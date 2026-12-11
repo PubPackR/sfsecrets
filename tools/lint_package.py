@@ -23,9 +23,10 @@ a new violation. Fix it, or mark a reviewed exception on its line with "# noqa: 
 count below its line fails too, until the line is lowered with --update, so the list only
 shrinks.
 
-With LINT_CHANGED_FROM set to a commit, a rule whose count rose points at its hits on the
-lines changed since that commit, as GitHub annotations. Without it, or when none of its hits
-is on a changed line, it lists every hit of the rule.
+A rule whose count rose points at its hits as GitHub annotations: every hit when the rule
+has no line, since all of them are new; otherwise, with LINT_CHANGED_FROM set to a commit,
+its hits on the lines changed since that commit. Without it, or when none of its hits is on
+a changed line, it lists every hit of the rule.
 
 Needs ruff 0.17.6 (tools/lint-requirements.txt); RUFF overrides where it is found. Another
 ruff counts differently, so a local --record with it would write wrong lines. Python's
@@ -62,9 +63,11 @@ Hit = collections.namedtuple("Hit", "path line rule message")
 
 
 def git(*args):
-    """Runs git in the current directory and returns its stdout."""
+    """Runs git in the current directory and returns its stdout. Decoded with
+    errors="replace": a file's content or name need not be UTF-8."""
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True, text=True, encoding="utf-8"
+        ["git", *args], check=True, capture_output=True, text=True, encoding="utf-8",
+        errors="replace",
     ).stdout
 
 
@@ -140,31 +143,61 @@ def write_exceptions(path, header, counts):
     pathlib.Path(path).write_text("\n".join(header + body) + "\n", encoding="utf-8", newline="\n")
 
 
-def changed_lines(base):
-    """The lines changed since a commit, as {path: set of the new file's line numbers}."""
+def changed_lines(base, files):
+    """The lines changed in the given files since a commit, as {path: set of the new file's
+    line numbers}. A deleted file gets none, and so does a path git quotes."""
+    if not files:
+        return {}
+    # As studyflix-apps tools/check_lint.py diffs: only the linted files, and options that
+    # keep a local git config from changing the output (prefixes, colour, external diff
+    # tools). git() decodes with errors="replace", since only the headers are read.
+    diff = git(
+        "-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff",
+        "--no-textconv", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/",
+        f"{base}...HEAD", "--", *files,
+    )
     changed = collections.defaultdict(set)
-    path = None
-    for line in git("diff", "--unified=0", "--no-color", base, "HEAD").splitlines():
-        if line.startswith("+++ "):
-            path = None if line == "+++ /dev/null" else line[len("+++ b/"):]
-        elif path is not None and (match := HUNK.match(line)):
-            start, size = int(match.group(1)), int(match.group(2) or 1)
-            changed[path].update(range(start, start + size))
+    path, in_header = None, False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            path, in_header = None, True
+        elif in_header and line.startswith("+++ "):
+            # Only in a file's header: an added line can read "+++ b/..." too.
+            name = line[len("+++ "):]
+            path = name[len("b/"):] if name.startswith("b/") else None
+        elif line.startswith("@@"):
+            in_header = False
+            match = HUNK.match(line)
+            if path and match:
+                start, size = int(match.group(1)), int(match.group(2) or 1)
+                changed[path].update(range(start, start + size))
     return changed
 
 
-def report_rule(rule_hits, changed):
-    """Prints the hits of one rule whose count rose: as GitHub annotations those on changed
-    lines, otherwise every hit of the rule."""
-    on_changed = [h for h in rule_hits if changed is not None and h.line in changed.get(h.path, ())]
-    if on_changed:
-        for hit in on_changed:
-            # GitHub's annotation syntax; % is escaped as it requires.
-            message = hit.message.replace("%", "%25")
+def select_hits(rule_hits, allowed, changed):
+    """As studyflix-apps tools/check_lint.py selects them, the hits to point at, of one rule
+    whose count rose: every hit when the rule has no line (allowed 0), since every hit is
+    new; otherwise those on changed lines. Empty when none lies on a changed line, or
+    changed is None."""
+    if allowed == 0:
+        return list(rule_hits)
+    if changed is None:
+        return []
+    return [h for h in rule_hits if h.line in changed.get(h.path, ())]
+
+
+def report_rule(rule_hits, allowed, changed):
+    """Prints the hits of one rule whose count rose: those select_hits picks as GitHub
+    annotations, or every hit of the rule as a list when it picks none."""
+    shown = select_hits(rule_hits, allowed, changed)
+    if shown:
+        for hit in shown:
+            # GitHub's annotation syntax: %, CR and LF escaped as it requires.
+            message = hit.message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
             print(f"::error file={hit.path},line={hit.line}::{hit.rule}: {message}")
     else:
         for hit in rule_hits:
-            print(f"  {hit.path}:{hit.line}: {hit.message}")
+            print(f"  {hit.path}:{hit.line}: {' '.join(hit.message.split())}")
 
 
 def main():
@@ -173,6 +206,8 @@ def main():
     mode.add_argument("--update", action="store_true", help="lower the lines to the counts")
     mode.add_argument("--record", action="store_true", help="write the counts as they are")
     args = parser.parse_args()
+    # A message can hold any character, and a Windows console's code page cannot print them all.
+    sys.stdout.reconfigure(errors="backslashreplace")
 
     files = python_files()
     hits = suppression_hits(files) + ruff_hits(files)
@@ -194,7 +229,7 @@ def main():
     rose = [rule for rule in rules if counts[rule] > listed.get(rule, 0)]
     fell = [rule for rule in rules if counts[rule] < listed.get(rule, 0)]
     base = os.environ.get("LINT_CHANGED_FROM", "")
-    changed = changed_lines(base) if base else None
+    changed = changed_lines(base, files) if base and rose else None
 
     for rule in rose:
         if rule == BLANKET_RULE:
@@ -203,7 +238,7 @@ def main():
             way_out = f'fix it, or mark a reviewed exception on its line with "# noqa: {rule}"'
         print(f"{rule}: {counts[rule]} hits, {EXCEPTIONS_FILE} allows {listed.get(rule, 0)}. "
               f"A new violation: {way_out}")
-        report_rule([hit for hit in hits if hit.rule == rule], changed)
+        report_rule([hit for hit in hits if hit.rule == rule], listed.get(rule, 0), changed)
     for rule in fell:
         print(f"{rule}: {counts[rule]} hits, {EXCEPTIONS_FILE} allows {listed[rule]}. "
               "Lower the line: python3 tools/lint_package.py --update")
