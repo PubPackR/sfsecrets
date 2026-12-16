@@ -8,7 +8,7 @@ secret names. Until 0.2.0 it lived in _legacy_map.py beside FILES, the file
 backend's routing table, which went with that backend.
 """
 
-SERVICES = {
+SERVICES = {  # noqa
     "postgresql": "studyflix-postgresql-connection",
     "admanager": "studyflix-admanager-service-account",
 }
