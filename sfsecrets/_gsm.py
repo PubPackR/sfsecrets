@@ -38,11 +38,18 @@ def _retry_policy():
     urllib3 does not offer: total=3 permits 3 retries IN ADDITION TO the initial
     request, so 4 attempts at a 10s timeout plus backoff sleeps of 0s, 2s and 4s
     is roughly 46 seconds.
+
+    respect_retry_after_header=False keeps that bound true. urllib3 honours a
+    Retry-After header on 413, 429 and 503 by default, for up to 6 hours per
+    retry, so one 503 asking for an hour would hold the job for an hour.
+    studyflix-apps' crawler resolver budgets with the 46 seconds
+    (READ_WORST_SECONDS), so the bound is a contract, not a comment.
     """
     from urllib3.util.retry import Retry
 
     return Retry(total=3, backoff_factor=1, status_forcelist=list(RETRY_STATUSES),
-                 allowed_methods=["GET"], raise_on_status=False)
+                 allowed_methods=["GET"], raise_on_status=False,
+                 respect_retry_after_header=False)
 
 
 def _project_from_key():
@@ -82,7 +89,7 @@ def gsm_project():
     return from_key if from_key else DEFAULT_PROJECT
 
 
-def _no_credentials_message():
+def _no_credentials_message(during_load=False):
     """Explain why authentication could not be obtained.
 
     google.auth raises one generic DefaultCredentialsError, so a missing key, an
@@ -91,6 +98,10 @@ def _no_credentials_message():
     application-default login" -- useless on a server, and actively misleading
     when the real cause is a key this uid cannot read. Ported from secretsR,
     where the same gap exists for the same reason.
+
+    during_load is True when google.auth.default() itself refused the file.
+    It does so before any network call, so a key it refused never reached
+    Google, and the last branch must not say Google rejected it.
 
     Never contains key contents.
     """
@@ -103,13 +114,24 @@ def _no_credentials_message():
                 "service-account key.")
     if not os.path.exists(gac):
         return f"GOOGLE_APPLICATION_CREDENTIALS points at {gac!r}, which does not exist."
+    if os.path.isdir(gac):
+        # The 2026-09-02 outage shape: a bind mount whose source file is
+        # missing creates a directory at the target. Before this branch it read
+        # "is readable but is not valid service-account key JSON".
+        return (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} is a directory, not a key "
+                "file (a bind mount of a missing file creates one).")
+    unreadable = (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} exists but is not readable "
+                  "by this process (uid mismatch on a 0400 key?).")
     if not os.access(gac, os.R_OK):
-        return (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} exists but is not readable by "
-                "this process (uid mismatch on a 0400 key?).")
+        return unreadable
     try:
         with open(gac, encoding="utf-8") as fh:
             parsed = json.load(fh)
-    except (OSError, ValueError):
+    except OSError:
+        # os.access() can say yes where open() says no (an ACL, a security
+        # module, a root-squashed mount). open() decides.
+        return unreadable
+    except ValueError:
         parsed = None
     if not isinstance(parsed, dict) or "type" not in parsed:
         return (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} is readable but is not valid "
@@ -128,6 +150,13 @@ def _no_credentials_message():
             return (f"the service-account key at {gac!r} is missing required field(s): "
                     f"{', '.join(missing)}. This is a locally malformed key -- it was "
                     "never sent to Google.")
+    if during_load:
+        # Every required field is present, yet google-auth refused the file
+        # while loading it: most often a private_key that does not parse.
+        return (f"the credentials file at {gac!r} has every required field, but "
+                "google-auth could not load it (most often a private_key that does "
+                "not parse). This is a locally malformed key -- it was never sent "
+                "to Google.")
     return (f"the service-account key at {gac!r} was rejected by Google.\n"
             "Common causes: the key was revoked or deleted, the service account "
             "is disabled, or this host's clock has drifted -- service-account "
@@ -142,6 +171,12 @@ def _session():
     gargle::token_fetch() does not cache across calls -- gargle is its token
     layer, httr2 only its HTTP layer. Porting the hand-rolled cache here would
     reimplement the library and leave two things to keep correct.
+
+    Raises outside the except block, for the reason _payload_of gives: google-auth
+    chains the JSONDecodeError of a key file it cannot parse, and its .doc is the
+    whole file, private key included. OSError is caught too, because google-auth
+    checks only that the path exists and then opens it outside its own try, so a
+    directory or a key this uid cannot read escaped as a bare OSError.
     """
     global _SESSION
     if _SESSION is not None:
@@ -151,10 +186,13 @@ def _session():
     from google.auth.transport.requests import AuthorizedSession
     from requests.adapters import HTTPAdapter
 
+    credentials = None
     try:
         credentials, _ = google.auth.default(scopes=[SCOPE])
-    except DefaultCredentialsError as exc:
-        raise RuntimeError(f"GSM: {_no_credentials_message()}") from exc
+    except (DefaultCredentialsError, OSError):
+        pass
+    if credentials is None:
+        raise RuntimeError(f"GSM: {_no_credentials_message(during_load=True)}")
     _SESSION = AuthorizedSession(credentials)
     _SESSION.mount("https://", HTTPAdapter(max_retries=_retry_policy()))
     return _SESSION
@@ -179,29 +217,41 @@ def secret_get_gsm(name, version="latest"):
     project = gsm_project()
     url = (f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/"
            f"{quote(name, safe='')}/versions/{quote(str(version), safe='')}:access")
+    # Every handler only BUILDS its message; the raise comes after the try
+    # statement. requests attaches the PreparedRequest to its exceptions, and
+    # its headers carry the bearer token -- on a laptop, google-auth's token
+    # refresh also carries the refresh token and client secret in its body. A
+    # raise inside an except block keeps the caught exception on __context__,
+    # `from None` or not (see _payload_of), so nothing caught here may stay
+    # reachable from what this function raises.
+    failure = None
     try:
         response = _session().get(url, timeout=TIMEOUT_SECONDS)
     except requests.exceptions.ConnectionError as exc:
-        raise RuntimeError(
+        failure = (
             f"GSM: could not reach Secret Manager for {name!r} after retries ({exc}). "
-            "Check network and DNS from this host.") from exc
-    except requests.exceptions.Timeout as exc:
-        raise RuntimeError(
+            "Check network and DNS from this host.")
+    except requests.exceptions.Timeout:
+        failure = (
             f"GSM: request for {name!r} timed out after retries. Check network and DNS "
-            "from this host.") from exc
+            "from this host.")
+    except requests.exceptions.RequestException as exc:
+        # Every other requests error: a body cut off mid-transfer
+        # (ChunkedEncodingError, whose chain holds the bytes read so far -- on
+        # a 200, payload.data), a body that does not decompress, a malformed
+        # header, a redirect loop. They used to escape without the "GSM: "
+        # prefix. Only the class name goes into the message, because str() of
+        # some of them quotes a header value.
+        failure = (
+            f"GSM: request for {name!r} in project {project!r} failed with "
+            f"{type(exc).__name__}. Check network, proxy and TLS settings on this "
+            "host.")
     except RefreshError as exc:
         # Raised by credentials.before_request() inside AuthorizedSession.request,
         # BEFORE any HTTP call -- so it is neither a ConnectionError nor a
         # Timeout and would otherwise propagate raw, naming neither the secret
-        # nor the project. A real Google-side rejection of the credentials
-        # themselves: a revoked/deleted key, a disabled service account, or
-        # host clock drift (service-account auth is JWT-signed and
-        # clock-sensitive).
-        raise RuntimeError(
-            f"GSM: authentication was refreshed but rejected by Google for {name!r} "
-            f"in project {project!r}. Common causes: the key was revoked or "
-            "deleted, the service account is disabled, or this host's clock has "
-            "drifted.") from exc
+        # nor the project. Google refused to issue a token.
+        failure = _refresh_failure(exc, name, project)
     except TransportError as exc:
         # Also raised from credentials.before_request() during the pre-request
         # token refresh, BEFORE any HTTP call to Secret Manager -- but unlike
@@ -210,22 +260,32 @@ def secret_get_gsm(name, version="latest"):
         # separate from _session()'s AuthorizedSession) wrapping a
         # requests.exceptions.RequestException it hit while reaching
         # oauth2.googleapis.com. TransportError subclasses GoogleAuthError, not
-        # requests.exceptions.*, so it is caught neither by the ConnectionError
-        # nor the Timeout handler above and would otherwise propagate raw,
-        # naming neither the secret nor the project. The fix is a network
-        # problem reaching the TOKEN endpoint, not Secret Manager itself.
-        raise RuntimeError(
+        # requests.exceptions.*, so it is caught by none of the handlers above
+        # and would otherwise propagate raw, naming neither the secret nor the
+        # project. The fix is a network problem reaching the TOKEN endpoint,
+        # not Secret Manager itself.
+        failure = (
             "GSM: could not reach the token endpoint (oauth2.googleapis.com) "
             f"while refreshing credentials for {name!r} in project {project!r} "
-            f"({exc}). Check network and DNS from this host.") from exc
+            f"({exc}). Check network and DNS from this host.")
+    if failure is not None:
+        raise RuntimeError(failure)
 
     status = response.status_code
     if status == 401:
         _session_reset()
+        # A token was found and sent, so "no Application Default Credentials
+        # found" -- the ladder's first branch -- would be false on a laptop.
+        # The ladder explains a key file; without one, the credential is the
+        # gcloud login.
+        if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", ""):
+            cause = _no_credentials_message()
+        else:
+            cause = ("The token came from this machine's gcloud login. Run: "
+                     "gcloud auth application-default login")
         raise RuntimeError(
             f"GSM: authentication rejected for {name!r}. The session has been "
-            "discarded; the next call will re-authenticate. "
-            f"{_no_credentials_message()}")
+            f"discarded; the next call will re-authenticate. {cause}")
     if status == 403:
         raise RuntimeError(
             f"GSM: access denied for {name!r} in project {project!r}. The calling "
@@ -244,6 +304,29 @@ def secret_get_gsm(name, version="latest"):
             f"HTTP {status} in project {project!r}. Check the Secret Manager service "
             "status.")
     return _payload_of(response, name, version)
+
+
+def _refresh_failure(exc, name, project):
+    """The message for a RefreshError: Google refused to issue a token.
+
+    The advice depends on whose credential it was. GOOGLE_APPLICATION_CREDENTIALS
+    set means a service-account key, as on every server (is_production() keys
+    off the same variable); unset means this machine's gcloud login, which
+    expires and is revoked. Google's reason ("invalid_grant: Invalid JWT
+    Signature.") is appended. google-auth builds args[0] from the token
+    endpoint's error response, or uses fixed text, so it holds no token; it is
+    capped and flattened because a non-JSON error page lands there whole.
+    """
+    reason = " ".join(str(exc.args[0]).split())[:200] if exc.args else ""
+    if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", ""):
+        advice = ("Common causes: the key was revoked or deleted, the service account "
+                  "is disabled, or this host's clock has drifted.")
+    else:
+        advice = ("The credential is this machine's gcloud login, which has expired "
+                  "or was revoked. Run: gcloud auth application-default login")
+    detail = f" ({reason})" if reason else ""
+    return (f"GSM: Google refused to issue a token for {name!r} in project "
+            f"{project!r}{detail}. {advice}")
 
 
 def _payload_of(response, name, version):
@@ -274,7 +357,9 @@ def _payload_of(response, name, version):
     if body is _UNSET:
         raise RuntimeError(
             f"GSM: response for {name!r} version {version} was not JSON")
-    payload = (body or {}).get("payload")
+    # A body that is valid JSON but not an object (a list, a string, null)
+    # falls to the shape check below; .get() on it raised AttributeError.
+    payload = body.get("payload") if isinstance(body, dict) else None
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, str):
         # A RuntimeError, not the TypeError TRY004 asks for: this checks Secret
@@ -291,12 +376,18 @@ def _payload_of(response, name, version):
     # payload decodes to something plausible instead of failing. That sits badly
     # beside the NUL and UTF-8 refusals below, which exist precisely because this
     # function does not trust the payload blindly.
+    #
+    # Raised outside the except block, like the UTF-8 step below: a non-ASCII
+    # character makes b64decode raise with a UnicodeEncodeError on __context__,
+    # and its .object is the whole of payload.data -- the secret's base64.
+    raw = _UNSET
     try:
         raw = base64.b64decode(data, validate=True)
-    except (ValueError, binascii.Error) as exc:
+    except (ValueError, binascii.Error):
+        pass
+    if raw is _UNSET:
         raise RuntimeError(
-            f"GSM: secret {name!r} version {version} did not decode as "
-            "base64") from exc
+            f"GSM: secret {name!r} version {version} did not decode as base64")
     # A NUL means the value was uploaded mis-encoded -- a UTF-16 file from a
     # PowerShell redirect is how this happens -- rather than that it is binary.
     # Returning it would give the caller something other than what was stored.

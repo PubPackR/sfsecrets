@@ -172,3 +172,112 @@ def test_the_retry_policy_covers_transient_statuses_and_not_403():
     assert 403 not in retry.status_forcelist
     assert list(retry.allowed_methods) == ["GET"]
     assert retry.raise_on_status is False
+
+
+# ---- 0.2.1: the review of 18.12.2026 (Asana 1221588964319822) ----
+
+FAKE_TOKEN = "FAKE-ACCESS-TOKEN-0123456789"
+
+
+def _request_with_a_token():
+    url = ("https://secretmanager.googleapis.com/v1/projects/p/secrets/s"
+           "/versions/latest:access")
+    return requests.Request(
+        "GET", url, headers={"Authorization": f"Bearer {FAKE_TOKEN}"}).prepare()
+
+
+def _network_errors():
+    from google.auth.exceptions import RefreshError, TransportError
+
+    request = _request_with_a_token()
+    return [
+        requests.exceptions.ConnectionError("boom", request=request),
+        requests.exceptions.Timeout("slow", request=request),
+        RefreshError("invalid_grant: Token has been expired or revoked."),
+        TransportError(requests.exceptions.ConnectionError("boom", request=request)),
+    ]
+
+
+@pytest.mark.parametrize("raised", _network_errors(), ids=lambda e: type(e).__name__)
+def test_a_network_error_does_not_keep_the_request_reachable(with_session, raised):
+    """F3: requests attaches the PreparedRequest to its exceptions, and its
+    headers carry the bearer token (on a laptop the token-refresh body carries
+    the refresh token and client secret). `raise ... from exc` inside the
+    handler kept them on __cause__ and __context__. The message keeps str(exc),
+    which holds neither."""
+    with_session(StatusSession(raises=raised))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert str(err.value).startswith("GSM: ")
+    assert err.value.__cause__ is None
+    assert err.value.__context__ is None
+    assert FAKE_TOKEN not in str(err.value)
+
+
+@pytest.mark.parametrize("raised", [
+    requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead"),
+    requests.exceptions.ContentDecodingError("bad gzip"),
+    requests.exceptions.InvalidHeader("Invalid Retry-After header: soon"),
+    requests.exceptions.TooManyRedirects("Exceeded 30 redirects."),
+], ids=lambda e: type(e).__name__)
+def test_any_other_requests_error_gets_a_gsm_message(with_session, raised):
+    """F4: only ConnectionError and Timeout were handled, so these escaped raw:
+    no "GSM: " prefix, no secret name, and the crawler resolver printed only the
+    class name. A 200 cut off mid-chunk also kept the partial body, the
+    secret's base64 included, on the chain. The message names the class only:
+    str() of these can carry a header value."""
+    with_session(StatusSession(raises=raised))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert str(err.value).startswith("GSM: ")
+    assert "studyflix-postgresql-connection" in str(err.value)
+    assert type(raised).__name__ in str(err.value)
+    assert str(raised) not in str(err.value)
+    assert err.value.__context__ is None
+
+
+def test_a_refresh_error_on_a_laptop_says_to_log_in_again(with_session):
+    """F7: without a key file the credential is the gcloud login, and a
+    RefreshError means it expired or was revoked. The message named only
+    service-account causes and dropped Google's reason."""
+    from google.auth.exceptions import RefreshError
+
+    with_session(StatusSession(
+        raises=RefreshError("invalid_grant: Token has been expired or revoked.")))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "gcloud auth application-default login" in str(err.value)
+    assert "invalid_grant: Token has been expired or revoked." in str(err.value)
+    assert "service account is disabled" not in str(err.value)
+
+
+def test_a_refresh_error_with_a_key_file_names_the_service_account_causes(
+        with_session, monkeypatch, tmp_path):
+    from google.auth.exceptions import RefreshError
+
+    gac = tmp_path / "sa.json"
+    gac.write_text('{"type": "service_account", "project_id": "test-project"}')
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(gac))
+    with_session(StatusSession(raises=RefreshError("invalid_grant: Invalid JWT Signature.")))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "service account is disabled" in str(err.value)
+    assert "invalid_grant: Invalid JWT Signature." in str(err.value)
+    assert "gcloud auth application-default login" not in str(err.value)
+
+
+def test_a_401_on_a_laptop_does_not_say_no_credentials_were_found(with_session):
+    """F8: a 401 means a token was found and then rejected. Without a key file
+    the message appended "no Application Default Credentials found"."""
+    with_session(StatusSession(FakeResponse(401)))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "no Application Default Credentials found" not in str(err.value)
+    assert "gcloud auth application-default login" in str(err.value)
+
+
+def test_the_retry_policy_ignores_retry_after():
+    """F10: urllib3 honours Retry-After for up to 6 hours per retry by default,
+    which broke the documented bound of about 46 seconds -- the bound the
+    crawler resolver budgets with (READ_WORST_SECONDS = 46)."""
+    assert _gsm._retry_policy().respect_retry_after_header is False

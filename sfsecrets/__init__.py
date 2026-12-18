@@ -10,10 +10,11 @@ dependency-installation step and the deploy only rsyncs files.
 Manager; `env` stays for tests and break-glass.
 """
 import os
+import re
 import warnings
 
 from ._backends import secret_get_env
-from ._gsm import secret_get_gsm
+from ._gsm import gsm_project, secret_get_gsm
 from ._names import SERVICES
 
 __all__ = [
@@ -27,6 +28,9 @@ __all__ = [
 _CACHE = {}
 
 _BACKENDS = ("gsm", "env")
+
+# Secret Manager's own rule for secret ids, and secretsR's.
+_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def is_production():
@@ -80,6 +84,14 @@ def secret_get(name, version="latest", key_dir=None, key=None):
             "them, they go in the next release.",
             DeprecationWarning, stacklevel=2)
 
+    # As in secretsR. Before 0.2.1 a None escaped as a bare TypeError, and a
+    # name such as ".." changed the request path. fullmatch, not a $ anchor,
+    # which also matches before a trailing newline.
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise RuntimeError(
+            f"secret_get(): {name!r} is not a valid secret name (letters, digits, "
+            "hyphen, underscore only)")
+
     chosen = backend()
     if is_production() and chosen != "gsm":
         raise RuntimeError(
@@ -88,11 +100,24 @@ def secret_get(name, version="latest", key_dir=None, key=None):
     if chosen not in _BACKENDS:
         raise RuntimeError(f"unknown SF_SECRET_BACKEND: {chosen!r}")
 
-    # The backend is part of the cache key, as in secretsR: switching
-    # SF_SECRET_BACKEND inside one process must not serve the other backend's
-    # value. key_dir and key are not part of it any more, because they no
-    # longer change what a name resolves to.
-    cache_key = (chosen, name, version)
+    # Only Secret Manager has versions. env used to accept a pin and ignore it,
+    # so a call that pinned version 3 got whatever the variable held and looked
+    # like it had worked. secretsR refuses it the same way.
+    if chosen != "gsm" and str(version) != "latest":
+        raise RuntimeError(
+            f"secret_get(): backend {chosen!r} cannot honour version {version!r} -- "
+            "only Secret Manager has versions. Drop the version argument, or set "
+            "SF_SECRET_BACKEND=gsm.")
+
+    # Everything that changes what a name resolves to is part of the cache key,
+    # as in secretsR: the backend, so switching SF_SECRET_BACKEND does not serve
+    # the other backend's value, and for gsm the project, so switching
+    # SF_GSM_PROJECT does not serve the other project's. In production
+    # gsm_project() reads the key file on every call, cache hits included; that
+    # is a small local read. key_dir and key are not part of it, because they
+    # no longer change what a name resolves to.
+    project = gsm_project() if chosen == "gsm" else None
+    cache_key = (chosen, project, name, version)
     if cache_key in _CACHE:
         return _CACHE[cache_key]
 

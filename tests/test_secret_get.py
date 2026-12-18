@@ -169,3 +169,72 @@ def test_an_unreadable_credentials_path_is_still_production(tmp_path, monkeypatc
         assert sfsecrets.is_production() is True
     finally:
         os.chmod(gac, 0o700)
+
+
+# ---- 0.2.1: the review of 18.12.2026 (Asana 1221588964319822) ----
+
+def test_the_cache_does_not_cross_projects(monkeypatch):
+    """F1: the project is part of the cache key, as in secretsR. Without it,
+    switching SF_GSM_PROJECT inside a process served the first project's value
+    without asking Secret Manager."""
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "gsm")
+    monkeypatch.setattr(sfsecrets, "secret_get_gsm",
+                        lambda n, v: "from-" + os.environ["SF_GSM_PROJECT"])
+    monkeypatch.setenv("SF_GSM_PROJECT", "project-a")
+    assert sfsecrets.secret_get("studyflix-test") == "from-project-a"
+    monkeypatch.setenv("SF_GSM_PROJECT", "project-b")
+    assert sfsecrets.secret_get("studyflix-test") == "from-project-b"
+
+
+def test_the_env_backend_refuses_a_pinned_version(monkeypatch):
+    """F9: env has no versions. Returning the variable for version "3" looked
+    like a pinned read and was not one; secretsR refuses it too."""
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "env")
+    monkeypatch.setenv("SF_SECRET_STUDYFLIX_TEST", "unversioned")
+    with pytest.raises(RuntimeError, match="cannot honour version"):
+        sfsecrets.secret_get("studyflix-test", version="3")
+    assert sfsecrets.secret_get("studyflix-test") == "unversioned"
+
+
+def test_the_env_backend_refuses_an_empty_value(monkeypatch):
+    """F9: an empty SF_SECRET_ variable is a mistake, not a credential."""
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "env")
+    monkeypatch.setenv("SF_SECRET_STUDYFLIX_TEST", "")
+    with pytest.raises(RuntimeError, match="SF_SECRET_STUDYFLIX_TEST is set but empty"):
+        sfsecrets.secret_get("studyflix-test")
+
+
+def test_a_missing_env_variable_still_raises_key_error(monkeypatch):
+    """Kept on purpose: pgaccessPy's tests/test_credentials.py asserts this
+    KeyError and its message, and its docstring documents it."""
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "env")
+    monkeypatch.delenv("SF_SECRET_STUDYFLIX_TEST", raising=False)
+    with pytest.raises(KeyError, match="SF_SECRET_STUDYFLIX_TEST is not set"):
+        sfsecrets.secret_get("studyflix-test")
+
+
+@pytest.mark.parametrize("name", [None, "", ".", "..", "a/b", "with space", "a.b",
+                                  "trailing-newline\n", 7])
+def test_an_invalid_name_is_refused_before_any_backend(monkeypatch, name):
+    """F13: Secret Manager ids, and secretsR, allow letters, digits, hyphen and
+    underscore only. Before, None escaped as a bare TypeError and ".." changed
+    the request path."""
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "gsm")
+    reached = []
+    monkeypatch.setattr(sfsecrets, "secret_get_gsm", lambda n, v: reached.append(n))
+    with pytest.raises(RuntimeError, match="not a valid secret name"):
+        sfsecrets.secret_get(name)
+    assert reached == []
+
+
+@pytest.mark.parametrize("name", ["studyflix-postgresql-connection", "A_b-9"])
+def test_a_valid_name_passes(monkeypatch, name):
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("SF_SECRET_BACKEND", "gsm")
+    monkeypatch.setattr(sfsecrets, "secret_get_gsm", lambda n, v: "from-gsm")
+    assert sfsecrets.secret_get(name) == "from-gsm"

@@ -21,7 +21,7 @@ Selected via the `SF_SECRET_BACKEND` environment variable (default `gsm`):
 | Backend | Selected by | Behaviour |
 |---|---|---|
 | `gsm` | `SF_SECRET_BACKEND=gsm`, or unset | Reads the secret from Google Secret Manager over REST, authenticating via Application Default Credentials. |
-| `env` | `SF_SECRET_BACKEND=env` | Reads `SF_SECRET_<NAME>` (name upper-cased, `-` to `_`). For local dev / CI. |
+| `env` | `SF_SECRET_BACKEND=env` | Reads `SF_SECRET_<NAME>` (name upper-cased, `-` to `_`). For local dev / CI. A missing variable raises `KeyError`, an empty one `RuntimeError`, and a pinned `version` is refused: only Secret Manager has versions. |
 
 On a host `sfsecrets.is_production()` considers production (the marker file
 `/etc/studyflix/production` exists, or `GOOGLE_APPLICATION_CREDENTIALS` names a
@@ -30,7 +30,25 @@ file that exists), any backend other than `gsm` is refused with a
 
 The secret names are a **contract with R**: `secretsR` resolves the same
 strings, so a name is never invented on the Python side or altered without
-updating both. `sfsecrets.SERVICES` maps service names to them.
+updating both. `sfsecrets.SERVICES` maps service names to them. A name may
+hold letters, digits, `-` and `_` only, as in Secret Manager and `secretsR`;
+anything else raises a `RuntimeError` before any backend is asked.
+
+A resolved value is cached for the life of the process, keyed on the backend,
+the name, the version and, for `gsm`, the project.
+
+## Errors
+
+Every failure of the `gsm` backend is a `RuntimeError` whose message starts
+with `GSM: ` and names the secret; callers such as `studyflix-apps`' crawler
+resolver print only such messages. No message holds a secret value, and
+nothing the backend caught stays attached to what it raises (`__cause__` and
+`__context__` are empty): a key file, a response body or a request with its
+bearer token would otherwise be reachable by anything that walks the chain.
+
+A request is bounded at about 46 seconds: four attempts at a 10-second
+timeout plus backoff. A `Retry-After` header is ignored, because it could
+stretch that bound to hours.
 
 ## The file backend is gone (0.2.0)
 
@@ -53,6 +71,7 @@ Manager.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SF_SECRET_BACKEND` | `gsm` | `gsm` or `env` |
+| `SF_GSM_PROJECT` | `studyflix-secrets` | The project that holds the secrets. Ignored in production, where the key's `project_id` decides. |
 
 ## Installation
 
@@ -77,6 +96,6 @@ uv run pytest tests -v
 
 ## Tests
 
-`tests/test_secret_get.py` covers dispatch, the production guard, the cache
-and the 0.2.0 removal; the `tests/test_gsm_*.py` files cover the gsm backend
-without a network.
+`tests/test_secret_get.py` covers dispatch, the production guard, the cache,
+name and version checks and the 0.2.0 removal; the `tests/test_gsm_*.py`
+files cover the gsm backend without a network.
