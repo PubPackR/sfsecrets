@@ -128,3 +128,26 @@ def test_the_name_is_url_encoded(fake):
     session = fake(FakeResponse(200, payload="v"))
     _gsm.secret_get_gsm("weird/name", "latest")
     assert "weird%2Fname" in session.url
+
+
+# ---- 0.2.1: the review of 18.12.2026 (Asana 1221588964319822) ----
+
+@pytest.mark.parametrize("body", [[1], "text", 5], ids=["list", "string", "number"])
+def test_a_body_that_is_not_an_object_hits_the_shape_check(fake, body):
+    """F11: (body or {}).get(...) raised a bare AttributeError for valid JSON
+    that is not an object."""
+    fake(FakeResponse(200, body=body))
+    with pytest.raises(RuntimeError, match="unexpected response shape"):
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+
+
+def test_a_payload_that_is_not_base64_does_not_chain_the_original_exception(fake):
+    """F12: a non-ASCII character makes b64decode raise ValueError, whose
+    __context__ is a UnicodeEncodeError holding the whole payload.data -- the
+    secret's base64. Raised outside the except block, as the UTF-8 step does."""
+    data = base64.b64encode(b"SUPERSECRETPASSWORD").decode() + "\u00e9"
+    fake(FakeResponse(200, body={"payload": {"data": data}}))
+    with pytest.raises(RuntimeError, match="did not decode as base64") as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert err.value.__cause__ is None
+    assert err.value.__context__ is None

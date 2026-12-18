@@ -101,3 +101,29 @@ def test_structurally_complete_key_falls_back_to_rejected_by_google(monkeypatch,
     msg = _gsm._no_credentials_message()
     assert "was rejected by Google" in msg
     assert "clock has drifted" in msg
+
+
+def test_a_directory_says_it_is_a_directory(monkeypatch, tmp_path):
+    """F5: before, a readable directory fell through to "readable but is not
+    valid service-account key JSON"."""
+    gac = tmp_path / "sa.json"
+    gac.mkdir()
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(gac))
+    msg = _gsm._no_credentials_message()
+    assert "is a directory" in msg
+
+
+def test_a_file_open_refuses_says_not_readable(monkeypatch, tmp_path):
+    """F5: os.access() can say yes where open() says no (an ACL, a security
+    module, a root-squashed mount); the ladder then called the key "readable
+    but not valid JSON". open() decides."""
+    gac = tmp_path / "sa.json"
+    gac.write_text(json.dumps({"type": "service_account"}))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(gac))
+
+    def _deny(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(_gsm, "open", _deny, raising=False)
+    msg = _gsm._no_credentials_message()
+    assert "not readable by this process" in msg
