@@ -9,5 +9,5 @@ import os
 def secret_get_env(name):
     var = "SF_SECRET_" + name.replace("-", "_").upper()
     if var not in os.environ:
-        raise KeyError("%s is not set" % var)
+        raise KeyError(f"{var} is not set")
     return os.environ[var]
