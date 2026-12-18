@@ -16,8 +16,13 @@ from ._backends import secret_get_env
 from ._gsm import secret_get_gsm
 from ._names import SERVICES
 
-__all__ = ["secret_get", "secret_cache_clear", "backend", "is_production",
-           "SERVICES"]
+__all__ = [
+    "SERVICES",
+    "backend",
+    "is_production",
+    "secret_cache_clear",
+    "secret_get",
+]
 
 _CACHE = {}
 
@@ -78,10 +83,10 @@ def secret_get(name, version="latest", key_dir=None, key=None):
     chosen = backend()
     if is_production() and chosen != "gsm":
         raise RuntimeError(
-            "this host is in production mode, so the %r backend is refused. "
-            "Set SF_SECRET_BACKEND=gsm." % chosen)
+            f"this host is in production mode, so the {chosen!r} backend is refused. "
+            "Set SF_SECRET_BACKEND=gsm.")
     if chosen not in _BACKENDS:
-        raise RuntimeError("unknown SF_SECRET_BACKEND: %r" % chosen)
+        raise RuntimeError(f"unknown SF_SECRET_BACKEND: {chosen!r}")
 
     # The backend is part of the cache key, as in secretsR: switching
     # SF_SECRET_BACKEND inside one process must not serve the other backend's

@@ -102,18 +102,18 @@ def _no_credentials_message():
                 "On a server point GOOGLE_APPLICATION_CREDENTIALS at the "
                 "service-account key.")
     if not os.path.exists(gac):
-        return "GOOGLE_APPLICATION_CREDENTIALS points at %r, which does not exist." % gac
+        return f"GOOGLE_APPLICATION_CREDENTIALS points at {gac!r}, which does not exist."
     if not os.access(gac, os.R_OK):
-        return ("GOOGLE_APPLICATION_CREDENTIALS %r exists but is not readable by "
-                "this process (uid mismatch on a 0400 key?)." % gac)
+        return (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} exists but is not readable by "
+                "this process (uid mismatch on a 0400 key?).")
     try:
         with open(gac, encoding="utf-8") as fh:
             parsed = json.load(fh)
     except (OSError, ValueError):
         parsed = None
     if not isinstance(parsed, dict) or "type" not in parsed:
-        return ("GOOGLE_APPLICATION_CREDENTIALS %r is readable but is not valid "
-                "service-account key JSON." % gac)
+        return (f"GOOGLE_APPLICATION_CREDENTIALS {gac!r} is readable but is not valid "
+                "service-account key JSON.")
     if parsed.get("type") == "service_account":
         # google.auth.default() wraps the ValueError that
         # from_service_account_info() raises for a missing/garbled required
@@ -125,13 +125,13 @@ def _no_credentials_message():
         missing = [field for field in ("client_email", "token_uri", "private_key")
                    if not parsed.get(field)]
         if missing:
-            return ("the service-account key at %r is missing required field(s): "
-                    "%s. This is a locally malformed key -- it was never sent to "
-                    "Google." % (gac, ", ".join(missing)))
-    return ("the service-account key at %r was rejected by Google.\n"
+            return (f"the service-account key at {gac!r} is missing required field(s): "
+                    f"{', '.join(missing)}. This is a locally malformed key -- it was "
+                    "never sent to Google.")
+    return (f"the service-account key at {gac!r} was rejected by Google.\n"
             "Common causes: the key was revoked or deleted, the service account "
             "is disabled, or this host's clock has drifted -- service-account "
-            "auth is JWT-signed and clock-sensitive." % gac)
+            "auth is JWT-signed and clock-sensitive.")
 
 
 def _session():
@@ -154,7 +154,7 @@ def _session():
     try:
         credentials, _ = google.auth.default(scopes=[SCOPE])
     except DefaultCredentialsError as exc:
-        raise RuntimeError("GSM: %s" % _no_credentials_message()) from exc
+        raise RuntimeError(f"GSM: {_no_credentials_message()}") from exc
     _SESSION = AuthorizedSession(credentials)
     _SESSION.mount("https://", HTTPAdapter(max_retries=_retry_policy()))
     return _SESSION
@@ -177,19 +177,18 @@ def secret_get_gsm(name, version="latest"):
     from google.auth.exceptions import RefreshError, TransportError
 
     project = gsm_project()
-    url = ("https://secretmanager.googleapis.com/v1/projects/%s/secrets/%s"
-           "/versions/%s:access"
-           % (project, quote(name, safe=""), quote(str(version), safe="")))
+    url = (f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/"
+           f"{quote(name, safe='')}/versions/{quote(str(version), safe='')}:access")
     try:
         response = _session().get(url, timeout=TIMEOUT_SECONDS)
     except requests.exceptions.ConnectionError as exc:
         raise RuntimeError(
-            "GSM: could not reach Secret Manager for %r after retries (%s). "
-            "Check network and DNS from this host." % (name, exc)) from exc
+            f"GSM: could not reach Secret Manager for {name!r} after retries ({exc}). "
+            "Check network and DNS from this host.") from exc
     except requests.exceptions.Timeout as exc:
         raise RuntimeError(
-            "GSM: request for %r timed out after retries. Check network and DNS "
-            "from this host." % name) from exc
+            f"GSM: request for {name!r} timed out after retries. Check network and DNS "
+            "from this host.") from exc
     except RefreshError as exc:
         # Raised by credentials.before_request() inside AuthorizedSession.request,
         # BEFORE any HTTP call -- so it is neither a ConnectionError nor a
@@ -199,10 +198,10 @@ def secret_get_gsm(name, version="latest"):
         # host clock drift (service-account auth is JWT-signed and
         # clock-sensitive).
         raise RuntimeError(
-            "GSM: authentication was refreshed but rejected by Google for %r "
-            "in project %r. Common causes: the key was revoked or deleted, the "
-            "service account is disabled, or this host's clock has drifted."
-            % (name, project)) from exc
+            f"GSM: authentication was refreshed but rejected by Google for {name!r} "
+            f"in project {project!r}. Common causes: the key was revoked or "
+            "deleted, the service account is disabled, or this host's clock has "
+            "drifted.") from exc
     except TransportError as exc:
         # Also raised from credentials.before_request() during the pre-request
         # token refresh, BEFORE any HTTP call to Secret Manager -- but unlike
@@ -217,34 +216,33 @@ def secret_get_gsm(name, version="latest"):
         # problem reaching the TOKEN endpoint, not Secret Manager itself.
         raise RuntimeError(
             "GSM: could not reach the token endpoint (oauth2.googleapis.com) "
-            "while refreshing credentials for %r in project %r (%s). Check "
-            "network and DNS from this host." % (name, project, exc)) from exc
+            f"while refreshing credentials for {name!r} in project {project!r} "
+            f"({exc}). Check network and DNS from this host.") from exc
 
     status = response.status_code
     if status == 401:
         _session_reset()
         raise RuntimeError(
-            "GSM: authentication rejected for %r. The session has been discarded; "
-            "the next call will re-authenticate. %s"
-            % (name, _no_credentials_message()))
+            f"GSM: authentication rejected for {name!r}. The session has been "
+            "discarded; the next call will re-authenticate. "
+            f"{_no_credentials_message()}")
     if status == 403:
         raise RuntimeError(
-            "GSM: access denied for %r in project %r. The calling principal needs "
-            "roles/secretmanager.secretAccessor on this secret." % (name, project))
+            f"GSM: access denied for {name!r} in project {project!r}. The calling "
+            "principal needs roles/secretmanager.secretAccessor on this secret.")
     if status == 404:
         raise RuntimeError(
-            "GSM: secret %r (version %s) not found in project %r."
-            % (name, version, project))
+            f"GSM: secret {name!r} (version {version}) not found in project "
+            f"{project!r}.")
     if status == 400:
         raise RuntimeError(
-            "GSM: bad request for %r version %s. If the newest version is "
-            "disabled, 'latest' fails -- pin an explicit version."
-            % (name, version))
+            f"GSM: bad request for {name!r} version {version}. If the newest version "
+            "is disabled, 'latest' fails -- pin an explicit version.")
     if status != 200:
         raise RuntimeError(
-            "GSM: request for %r version %s failed after retries with HTTP %s in "
-            "project %r. Check the Secret Manager service status."
-            % (name, version, status, project))
+            f"GSM: request for {name!r} version {version} failed after retries with "
+            f"HTTP {status} in project {project!r}. Check the Secret Manager service "
+            "status.")
     return _payload_of(response, name, version)
 
 
@@ -275,13 +273,19 @@ def _payload_of(response, name, version):
         pass
     if body is _UNSET:
         raise RuntimeError(
-            "GSM: response for %r version %s was not JSON" % (name, version))
+            f"GSM: response for {name!r} version {version} was not JSON")
     payload = (body or {}).get("payload")
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, str):
-        raise RuntimeError(
-            "GSM: unexpected response shape for %r version %s (no payload.data)"
-            % (name, version))
+        # A RuntimeError, not the TypeError TRY004 asks for: this checks Secret
+        # Manager's answer, not an argument the caller passed, and a missing
+        # payload.data lands here too. Every error this module raises itself is a
+        # RuntimeError whose message starts with "GSM: ", and callers rely on it:
+        # studyflix-apps' crawler resolver (images/crawler/resolver/resolve.py,
+        # error_text) prints the message only for such a RuntimeError.
+        raise RuntimeError(  # noqa: TRY004 -- a response check, see above
+            f"GSM: unexpected response shape for {name!r} version {version} "
+            "(no payload.data)")
     # validate=True: without it, b64decode silently DISCARDS characters outside
     # the base64 alphabet and complains only about padding, so a corrupted
     # payload decodes to something plausible instead of failing. That sits badly
@@ -291,8 +295,8 @@ def _payload_of(response, name, version):
         raw = base64.b64decode(data, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise RuntimeError(
-            "GSM: secret %r version %s did not decode as base64"
-            % (name, version)) from exc
+            f"GSM: secret {name!r} version {version} did not decode as "
+            "base64") from exc
     # A NUL means the value was uploaded mis-encoded -- a UTF-16 file from a
     # PowerShell redirect is how this happens -- rather than that it is binary.
     # Returning it would give the caller something other than what was stored.
@@ -302,8 +306,8 @@ def _payload_of(response, name, version):
     # correctness reason is carried across.
     if b"\x00" in raw:
         raise RuntimeError(
-            "GSM: secret %r version %s contains NUL bytes; binary payloads are "
-            "out of scope" % (name, version))
+            f"GSM: secret {name!r} version {version} contains NUL bytes; binary "
+            "payloads are out of scope")
     decoded = _UNSET
     try:
         decoded = raw.decode("utf-8")
@@ -320,5 +324,5 @@ def _payload_of(response, name, version):
         pass
     if decoded is _UNSET:
         raise RuntimeError(
-            "GSM: secret %r version %s is not valid UTF-8" % (name, version))
+            f"GSM: secret {name!r} version {version} is not valid UTF-8")
     return decoded
