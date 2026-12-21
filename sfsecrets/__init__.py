@@ -7,11 +7,11 @@ Vendored as a git submodule, never pip-installed -- the FlowForce host runs no
 dependency-installation step and the deploy only rsyncs files.
 
 0.2.0 removed the file backend (Plan F). Every runtime resolves from Secret
-Manager; `env` stays for tests and break-glass.
+Manager; `env` stays for tests and break-glass. 0.3.0 removed secret_get()'s
+key_dir and key, which belonged to it.
 """
 import os
 import re
-import warnings
 
 from ._backends import secret_get_env
 from ._gsm import gsm_project, secret_get_gsm
@@ -65,25 +65,13 @@ def backend():
     return chosen
 
 
-def secret_get(name, version="latest", key_dir=None, key=None):
+def secret_get(name, version="latest"):
     """Resolve one secret by its NAME -- the same name secretsR uses.
 
-    `key_dir` and `key` belonged to the file backend, which 0.2.0 removed. They
-    stay accepted for this release only, because callers pass `key_dir` on
-    every call, gsm included, where it never had an effect: admanager-control's
-    credential_manager and admanager_auth (which also passes `key`), and
-    pgaccessPy's credentials. Refusing them would force sfsecrets, pgaccessPy
-    and both admanager folders to change in one step. So they are ignored,
-    exactly as gsm and env always ignored them, and a DeprecationWarning names
-    them: pytest shows it, a job's log stays quiet. They go in the next release.
+    0.3.0 removed `key_dir` and `key`. They belonged to the file backend, which
+    0.2.0 removed, and 0.2.0 ignored them with a DeprecationWarning. Passing
+    either now raises Python's own TypeError.
     """
-    if key_dir is not None or key is not None:
-        warnings.warn(
-            "sfsecrets.secret_get(): key_dir and key belonged to the file "
-            "backend, which sfsecrets 0.2.0 removed. They are ignored; drop "
-            "them, they go in the next release.",
-            DeprecationWarning, stacklevel=2)
-
     # As in secretsR. Before 0.2.1 a None escaped as a bare TypeError, and a
     # name such as ".." changed the request path. fullmatch, not a $ anchor,
     # which also matches before a trailing newline.
@@ -114,8 +102,7 @@ def secret_get(name, version="latest", key_dir=None, key=None):
     # the other backend's value, and for gsm the project, so switching
     # SF_GSM_PROJECT does not serve the other project's. In production
     # gsm_project() reads the key file on every call, cache hits included; that
-    # is a small local read. key_dir and key are not part of it, because they
-    # no longer change what a name resolves to.
+    # is a small local read.
     project = gsm_project() if chosen == "gsm" else None
     cache_key = (chosen, project, name, version)
     if cache_key in _CACHE:
