@@ -57,24 +57,27 @@ def test_an_unknown_backend_is_still_refused(monkeypatch):
         sfsecrets.secret_get("studyflix-test")
 
 
-@pytest.mark.parametrize("kwargs", [{"key_dir": "../../keys"}, {"key": "k"},
-                                    {"key_dir": "PostgreSQL_DB", "key": b"k"}])
-def test_key_dir_and_key_are_ignored_with_a_deprecation_warning(monkeypatch, kwargs):
-    """admanager-control and pgaccessPy pass key_dir on every call, gsm
-    included. Refusing it would break them the day they move to 0.2.0, so it
-    is ignored, as gsm always ignored it, and named in a DeprecationWarning."""
+@pytest.mark.parametrize(("args", "kwargs"), [
+    ((), {"key_dir": "../../keys"}),
+    ((), {"key": "k"}),
+    ((), {"key_dir": "PostgreSQL_DB", "key": b"k"}),
+    (("latest", "../../keys"), {}),  # key_dir by position
+], ids=["key_dir", "key", "both", "positional"])
+def test_key_dir_and_key_are_refused_with_a_type_error(monkeypatch, args, kwargs):
+    """0.3.0 removed key_dir and key. They belonged to the file backend, which
+    0.2.0 removed and which ignored them with a DeprecationWarning. Python's
+    own TypeError is the refusal, before any backend is asked: no caller on
+    main passed either when they went (checked 21.12.2026)."""
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.setenv("SF_SECRET_BACKEND", "gsm")
-    seen = []
-    monkeypatch.setattr(sfsecrets, "secret_get_gsm",
-                        lambda n, v: seen.append((n, v)) or "from-gsm")
-    with pytest.warns(DeprecationWarning, match="key_dir and key"):
-        value = sfsecrets.secret_get("studyflix-postgresql-connection", **kwargs)
-    assert value == "from-gsm"
-    assert seen == [("studyflix-postgresql-connection", "latest")]
+    reached = []
+    monkeypatch.setattr(sfsecrets, "secret_get_gsm", lambda n, v: reached.append(n))
+    with pytest.raises(TypeError):
+        sfsecrets.secret_get("studyflix-postgresql-connection", *args, **kwargs)
+    assert reached == []
 
 
-def test_no_warning_without_key_dir_or_key(monkeypatch):
+def test_a_plain_call_raises_no_warning(monkeypatch):
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.setenv("SF_SECRET_BACKEND", "gsm")
     monkeypatch.setattr(sfsecrets, "secret_get_gsm", lambda n, v: "from-gsm")

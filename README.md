@@ -59,11 +59,9 @@ Manager.
 
 - `SF_SECRET_BACKEND=file` raises a `RuntimeError` naming the removal, from
   `backend()` and from `secret_get()`.
-- `secret_get()` still accepts `key_dir` and `key` for this release, ignores
-  them as the `gsm` and `env` backends always did, and emits a
-  `DeprecationWarning` when either is passed. Callers pass `key_dir` on every
-  call, so refusing it would break them the day they move to 0.2.0. Both
-  arguments go in the next release.
+- `secret_get()` takes no `key_dir` or `key` since 0.3.0: passing either
+  raises a `TypeError`. 0.2.0 still accepted them, ignored them as the `gsm`
+  and `env` backends always had, and emitted a `DeprecationWarning`.
 - `DB_MASTER_KEY`, `ADMANAGER_DECRYPT_KEY` and `SF_KEY_DIR` are read by nothing.
 
 ## Configuration
