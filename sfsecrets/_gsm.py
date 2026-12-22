@@ -67,6 +67,24 @@ def _project_from_key():
     return parsed.get("project_id")
 
 
+def _credentials_file_type():
+    """The "type" of the file GOOGLE_APPLICATION_CREDENTIALS names, or None.
+
+    Silent on purpose, like _project_from_key(): a missing, unreadable or
+    unparsable file is _no_credentials_message()'s to explain, and a parse
+    error could quote the key.
+    """
+    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+    if not gac or not os.path.isfile(gac):
+        return None
+    try:
+        with open(gac, encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return parsed.get("type") if isinstance(parsed, dict) else None
+
+
 def gsm_project():
     """Which project holds the secrets.
 
@@ -87,6 +105,14 @@ def gsm_project():
         return os.environ.get("SF_GSM_PROJECT", "") or DEFAULT_PROJECT
     from_key = _project_from_key()
     return from_key if from_key else DEFAULT_PROJECT
+
+
+# For a gcloud login named by GOOGLE_APPLICATION_CREDENTIALS. google.auth reads
+# the variable before gcloud's default login, so a new login helps only once the
+# variable no longer names the old file.
+_GAC_LOGIN_ADVICE = ("Run gcloud auth application-default login, then unset "
+                     "GOOGLE_APPLICATION_CREDENTIALS or point it at the new login "
+                     "file: the variable is read before gcloud's default login.")
 
 
 def _no_credentials_message(during_load=False):
@@ -150,6 +176,14 @@ def _no_credentials_message(during_load=False):
             return (f"the service-account key at {gac!r} is missing required field(s): "
                     f"{', '.join(missing)}. This is a locally malformed key -- it was "
                     "never sent to Google.")
+    if parsed.get("type") == "authorized_user":
+        # A gcloud login, not a key. The load branch's "every required field"
+        # and the last branch's key and clock advice are written for a
+        # service-account key; for a login the cure is a new login.
+        cause = ("google-auth could not load it (an incomplete or damaged file)"
+                 if during_load else "Google refused it (it has expired or was revoked)")
+        return (f"the gcloud login in GOOGLE_APPLICATION_CREDENTIALS {gac!r} is not "
+                f"usable: {cause}.\n{_GAC_LOGIN_ADVICE}")
     if during_load:
         # Every required field is present, yet google-auth refused the file
         # while loading it: most often a private_key that does not parse.
@@ -311,16 +345,22 @@ def _refresh_failure(exc, name, project):
 
     The advice depends on whose credential it was. GOOGLE_APPLICATION_CREDENTIALS
     set means a service-account key, as on every server (is_production() keys
-    off the same variable); unset means this machine's gcloud login, which
-    expires and is revoked. Google's reason ("invalid_grant: Invalid JWT
+    off the same variable), unless the file is a gcloud login (type
+    authorized_user); unset means this machine's gcloud login. A login expires
+    and is revoked. Google's reason ("invalid_grant: Invalid JWT
     Signature.") is appended. google-auth builds args[0] from the token
     endpoint's error response, or uses fixed text, so it holds no token; it is
     capped and flattened because a non-JSON error page lands there whole.
     """
     reason = " ".join(str(exc.args[0]).split())[:200] if exc.args else ""
     if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", ""):
-        advice = ("Common causes: the key was revoked or deleted, the service account "
-                  "is disabled, or this host's clock has drifted.")
+        if _credentials_file_type() == "authorized_user":
+            advice = ("The credential is the gcloud login in "
+                      "GOOGLE_APPLICATION_CREDENTIALS, which has expired or was "
+                      f"revoked. {_GAC_LOGIN_ADVICE}")
+        else:
+            advice = ("Common causes: the key was revoked or deleted, the service "
+                      "account is disabled, or this host's clock has drifted.")
     else:
         advice = ("The credential is this machine's gcloud login, which has expired "
                   "or was revoked. Run: gcloud auth application-default login")
