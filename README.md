@@ -35,7 +35,13 @@ hold letters, digits, `-` and `_` only, as in Secret Manager and `secretsR`;
 anything else raises a `RuntimeError` before any backend is asked.
 
 A resolved value is cached for the life of the process, keyed on the backend,
-the name, the version and, for `gsm`, the project.
+the name, the version and, for `gsm`, the project. A scheduled job is a new
+process on every run and picks up a rotated secret by itself; a process that
+lives across a rotation keeps the old value until it is restarted, as the
+rotation runbook says (`Shiny-0-studyflix-infrastructure/docs/credential-rotation.md`).
+In a long-lived interactive session, `sfsecrets.secret_cache_clear()` makes the
+next `secret_get` read the backend again; a connection opened before keeps the
+old credential.
 
 ## Errors
 

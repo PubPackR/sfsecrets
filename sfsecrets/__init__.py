@@ -118,7 +118,10 @@ def secret_get(name, version="latest"):
 
 
 def secret_cache_clear():
-    """Drop every cached value. The rotation runbook's answer for a
-    long-running process that must pick up a new version without restarting.
+    """Drop every cached value, so the next secret_get reads the backend again.
+
+    For a long-lived interactive session that must pick up a rotated secret
+    without restarting. A connection opened before keeps the old credential;
+    a long-running service is restarted instead (README).
     """
     _CACHE.clear()
