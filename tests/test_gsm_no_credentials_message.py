@@ -103,6 +103,42 @@ def test_structurally_complete_key_falls_back_to_rejected_by_google(monkeypatch,
     assert "clock has drifted" in msg
 
 
+def _write_login(tmp_path):
+    gac = tmp_path / "application_default_credentials.json"
+    gac.write_text(json.dumps({
+        "type": "authorized_user",
+        "client_id": "fake-client-id",
+        "client_secret": "fake-client-secret",
+        "refresh_token": "fake-refresh-token",
+    }))
+    return str(gac)
+
+
+def test_a_login_file_google_refused_says_to_log_in_again(monkeypatch, tmp_path):
+    """A gcloud login in GOOGLE_APPLICATION_CREDENTIALS fell through to the
+    service-account key's "rejected by Google" and its key and clock causes."""
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", _write_login(tmp_path))
+    msg = _gsm._no_credentials_message()
+    assert "the gcloud login in GOOGLE_APPLICATION_CREDENTIALS" in msg
+    assert "Google refused it" in msg
+    assert "gcloud auth application-default login" in msg
+    assert "unset GOOGLE_APPLICATION_CREDENTIALS" in msg
+    assert "rejected by Google" not in msg
+    assert "service-account" not in msg
+
+
+def test_a_login_file_google_auth_could_not_load_is_not_blamed_on_google(
+        monkeypatch, tmp_path):
+    """during_load: google-auth refused the file before any network call, so
+    neither "Google refused it" nor the key branch's "every required field"."""
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", _write_login(tmp_path))
+    msg = _gsm._no_credentials_message(during_load=True)
+    assert "could not load it" in msg
+    assert "gcloud auth application-default login" in msg
+    assert "Google refused" not in msg
+    assert "every required field" not in msg
+
+
 def test_a_directory_says_it_is_a_directory(monkeypatch, tmp_path):
     """F5: before, a readable directory fell through to "readable but is not
     valid service-account key JSON"."""

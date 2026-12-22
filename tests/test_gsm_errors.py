@@ -266,6 +266,59 @@ def test_a_refresh_error_with_a_key_file_names_the_service_account_causes(
     assert "gcloud auth application-default login" not in str(err.value)
 
 
+def _login_file(tmp_path):
+    gac = tmp_path / "application_default_credentials.json"
+    gac.write_text('{"type": "authorized_user", "client_id": "fake-client-id", '
+                   '"client_secret": "fake-client-secret", '
+                   '"refresh_token": "fake-refresh-token"}')
+    return str(gac)
+
+
+def test_a_refresh_error_with_a_login_file_says_to_log_in_again(
+        with_session, monkeypatch, tmp_path):
+    """A gcloud login named by GOOGLE_APPLICATION_CREDENTIALS got the
+    service-account causes: a set variable was taken to mean a key."""
+    from google.auth.exceptions import RefreshError
+
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", _login_file(tmp_path))
+    with_session(StatusSession(
+        raises=RefreshError("invalid_grant: Token has been expired or revoked.")))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "gcloud auth application-default login" in str(err.value)
+    assert "unset GOOGLE_APPLICATION_CREDENTIALS" in str(err.value)
+    assert "invalid_grant: Token has been expired or revoked." in str(err.value)
+    assert "service account is disabled" not in str(err.value)
+
+
+def test_a_refresh_error_with_an_unparsable_key_file_keeps_the_key_advice(
+        with_session, monkeypatch, tmp_path):
+    """Reading the file's type must stay silent: a parse error can quote the
+    key, and an unreadable file is the key advice's case, not a login's."""
+    from google.auth.exceptions import RefreshError
+
+    gac = tmp_path / "sa.json"
+    gac.write_text('{"type": "service_account", "private_key": "KEY-BYTES-NOT-FOR-LOGS')
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(gac))
+    with_session(StatusSession(raises=RefreshError("invalid_grant")))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "service account is disabled" in str(err.value)
+    assert "KEY-BYTES-NOT-FOR-LOGS" not in str(err.value)
+
+
+def test_a_401_with_a_login_file_is_not_blamed_on_a_key(with_session, monkeypatch, tmp_path):
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", _login_file(tmp_path))
+    with_session(StatusSession(FakeResponse(401)))
+    with pytest.raises(RuntimeError) as err:
+        _gsm.secret_get_gsm("studyflix-postgresql-connection", "latest")
+    assert "the gcloud login in GOOGLE_APPLICATION_CREDENTIALS" in str(err.value)
+    assert "Google refused it" in str(err.value)
+    assert "gcloud auth application-default login" in str(err.value)
+    assert "rejected by Google" not in str(err.value)
+    assert "clock has drifted" not in str(err.value)
+
+
 def test_a_401_on_a_laptop_does_not_say_no_credentials_were_found(with_session):
     """F8: a 401 means a token was found and then rejected. Without a key file
     the message appended "no Application Default Credentials found"."""
